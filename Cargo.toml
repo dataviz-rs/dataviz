@@ -23,13 +23,13 @@ harfrust = { version = "0.16", optional = true }
 image = { version = "0.25.6", default-features = false, features = ["png"] }
 minifb = { version = "0.29", optional = true }
 png = "0.18"
-resvg = "0.50"
+resvg = "0.51"
 unicode-bidi = "0.3.18"
 svg2pdf = { version = "0.13", optional = true }
 serde_json = { version = "1", optional = true, features = ["preserve_order"] }
 # Decompresses the states/provinces map (already used by png).
 flate2 = { version = "1", optional = true }
-wgpu = { version = "30", optional = true }
+wgpu = { version = "31", optional = true }
 
 [features]
 default = ["window", "formats", "full-font", "shaping", "gzip"]
