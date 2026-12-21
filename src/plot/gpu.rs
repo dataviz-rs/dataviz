@@ -11,6 +11,10 @@
 //! The device, pipelines, atlas and targets are created once and reused;
 //! each render uploads the frame's geometry, draws it in one render pass and
 //! reads the pixels back.
+//!
+//! [`GpuRenderer`] is the variant for GUIs that already own a wgpu device:
+//! it builds the same pipelines on the caller's device and queue and draws
+//! into a texture that the caller owns, with no read-back to the CPU.
 
 use super::color::Color;
 use super::output::Error;
@@ -108,12 +112,17 @@ struct Targets {
     size: (u32, u32),
     msaa: Option<wgpu::TextureView>,
     resolve_view: wgpu::TextureView,
-    /// Converted image (see `fs_post`), copied to `readback`.
-    post: wgpu::Texture,
-    post_view: wgpu::TextureView,
     post_bind: wgpu::BindGroup,
     depth: wgpu::TextureView,
-    readback: wgpu::Buffer,
+    /// None when drawing into a texture of the caller.
+    readback: Option<Readback>,
+}
+
+/// The converted image (see `fs_post`) and the buffer it is copied to.
+struct Readback {
+    post: wgpu::Texture,
+    post_view: wgpu::TextureView,
+    buffer: wgpu::Buffer,
     row: u32,
 }
 
@@ -251,7 +260,16 @@ impl Gpu {
                 .sample_count_supported(4)
         };
         let samples = if ok4(COLOR) && ok4(DEPTH) { 4 } else { 1 };
+        let gpu = Gpu::from_parts(device, queue, samples);
+        // Errors are reported through error scopes in `render`, never panics.
+        gpu.device
+            .on_uncaptured_error(Arc::new(|e| eprintln!("dataviz: GPU error: {e}")));
+        Ok(gpu)
+    }
 
+    /// The pipelines, samplers and atlas on an existing device. `samples` is
+    /// the MSAA sample count of the targets (4 or 1).
+    fn from_parts(device: wgpu::Device, queue: wgpu::Queue, samples: u32) -> Gpu {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("dataviz"),
             source: wgpu::ShaderSource::Wgsl(include_str!("gpu.wgsl").into()),
@@ -662,9 +680,12 @@ impl Gpu {
                 },
             ],
         });
-        // Errors are reported through error scopes in `render`, never panics.
-        device.on_uncaptured_error(Arc::new(|e| eprintln!("dataviz: GPU error: {e}")));
-        Ok(Gpu {
+
+        // This must not install an uncaptured-error handler: the device may
+        // belong to a GUI toolkit (see [`GpuRenderer`]), and the handler is
+        // device-wide, so it would replace the host's. `Gpu::new`, which opens
+        // its own device, sets one.
+        Gpu {
             no_image,
             nearest,
             linear: sampler(wgpu::FilterMode::Linear),
@@ -687,10 +708,11 @@ impl Gpu {
             bind,
             atlas,
             state: Mutex::default(),
-        })
+        }
     }
 
-    fn targets(&self, w: u32, h: u32) -> Targets {
+    /// Render targets for `w × h`, with the CPU read-back if `readback`.
+    fn targets(&self, w: u32, h: u32, readback: bool) -> Targets {
         let tex = |samples, format, usage| {
             self.device.create_texture(&wgpu::TextureDescriptor {
                 label: None,
@@ -710,7 +732,6 @@ impl Gpu {
         let att = wgpu::TextureUsages::RENDER_ATTACHMENT;
         let resolve = tex(1, COLOR, att | wgpu::TextureUsages::TEXTURE_BINDING);
         let resolve_view = resolve.create_view(&Default::default());
-        let post = tex(1, COLOR, att | wgpu::TextureUsages::COPY_SRC);
         let post_bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &self.image_layout,
@@ -731,17 +752,22 @@ impl Gpu {
             msaa: (self.samples > 1)
                 .then(|| tex(self.samples, COLOR, att).create_view(&Default::default())),
             resolve_view,
-            post_view: post.create_view(&Default::default()),
-            post,
             post_bind,
             depth: tex(self.samples, DEPTH, att).create_view(&Default::default()),
-            readback: self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: None,
-                size: row as u64 * h as u64,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
+            readback: readback.then(|| {
+                let post = tex(1, COLOR, att | wgpu::TextureUsages::COPY_SRC);
+                Readback {
+                    post_view: post.create_view(&Default::default()),
+                    post,
+                    buffer: self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: None,
+                        size: row as u64 * h as u64,
+                        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }),
+                    row,
+                }
             }),
-            row,
         }
     }
 
@@ -1660,10 +1686,12 @@ impl Builder<'_> {
     }
 }
 
-/// Destination of the read-back pixels.
+/// Destination of the rendered image.
 enum Sink<'a> {
     Pixmap(&'a mut Option<Pixmap>),
     Out(Out<'a>),
+    /// A texture of the caller's device (straight alpha); nothing is read back.
+    Texture(&'a wgpu::Texture),
 }
 
 /// Renders `scene` at `scale` into `pixmap` (premultiplied RGBA).
@@ -1673,7 +1701,7 @@ pub(crate) fn render(
     scale: f64,
     pixmap: &mut Option<Pixmap>,
 ) -> Result<(), Error> {
-    render_sink(scene, fonts, scale, Sink::Pixmap(pixmap))
+    render_sink(gpu()?, scene, fonts, scale, Sink::Pixmap(pixmap))
 }
 
 /// Renders `scene` at `scale`, converting the read-back pixels into `out`.
@@ -1683,11 +1711,16 @@ pub(crate) fn render_out(
     scale: f64,
     out: Out<'_>,
 ) -> Result<(), Error> {
-    render_sink(scene, fonts, scale, Sink::Out(out))
+    render_sink(gpu()?, scene, fonts, scale, Sink::Out(out))
 }
 
-fn render_sink(scene: &Scene, fonts: &FontSet, scale: f64, sink: Sink<'_>) -> Result<(), Error> {
-    let gpu = gpu()?;
+fn render_sink(
+    gpu: &Gpu,
+    scene: &Scene,
+    fonts: &FontSet,
+    scale: f64,
+    sink: Sink<'_>,
+) -> Result<(), Error> {
     let memory = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let validation = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
     let r = render_inner(gpu, scene, fonts, scale, sink);
@@ -1740,14 +1773,23 @@ fn render_inner(
         }
     }
 
-    if state.targets.as_ref().is_none_or(|t| t.size != (w, h)) {
-        state.targets = Some(gpu.targets(w, h));
+    if let Sink::Texture(t) = &sink {
+        check_output(t, w, h)?;
+    }
+    let readback = !matches!(sink, Sink::Texture(_));
+    if state
+        .targets
+        .as_ref()
+        .is_none_or(|t| t.size != (w, h) || t.readback.is_some() != readback)
+    {
+        state.targets = Some(gpu.targets(w, h, readback));
     }
     let targets = state.targets.as_ref().expect("created above");
     let mode = match &sink {
         Sink::Pixmap(_) => 0.0,
         Sink::Out(Out::Orgb(_)) => 1.0,
-        Sink::Out(Out::Pixels(_)) => 2.0,
+        // Straight alpha, like `Pixels`
+        Sink::Out(Out::Pixels(_)) | Sink::Texture(_) => 2.0,
     };
     gpu.queue
         .write_buffer(&gpu.globals, 0, bytes(&[w as f32, h as f32, mode, 0.0]));
@@ -1928,10 +1970,24 @@ fn render_inner(
         }
     }
     {
+        let texture_view;
+        let out_view = match &sink {
+            Sink::Texture(t) => {
+                texture_view = t.create_view(&Default::default());
+                &texture_view
+            }
+            _ => {
+                &targets
+                    .readback
+                    .as_ref()
+                    .expect("CPU sinks read back")
+                    .post_view
+            }
+        };
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("post"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &targets.post_view,
+                view: out_view,
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
@@ -1949,31 +2005,37 @@ fn render_inner(
         pass.set_bind_group(1, &targets.post_bind, &[]);
         pass.draw(0..3, 0..1);
     }
-    enc.copy_texture_to_buffer(
-        targets.post.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
-            buffer: &targets.readback,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(targets.row),
-                rows_per_image: Some(h),
+    if let Some(rb) = &targets.readback {
+        enc.copy_texture_to_buffer(
+            rb.post.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &rb.buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(rb.row),
+                    rows_per_image: Some(h),
+                },
             },
-        },
-        wgpu::Extent3d {
-            width: w,
-            height: h,
-            depth_or_array_layers: 1,
-        },
-    );
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
     gpu.queue.submit([enc.finish()]);
+
+    // Into a caller's texture there is nothing to read back: whatever the
+    // caller submits to the queue next sees the finished image.
+    let Some(rb) = &targets.readback else {
+        return Ok(());
+    };
 
     // Read back.
     let (tx, rx) = std::sync::mpsc::channel();
-    targets
-        .readback
-        .map_async(wgpu::MapMode::Read, .., move |r| {
-            let _ = tx.send(r);
-        });
+    rb.buffer.map_async(wgpu::MapMode::Read, .., move |r| {
+        let _ = tx.send(r);
+    });
     gpu.device
         .poll(wgpu::PollType::wait_indefinitely())
         .map_err(|e| Error::Render(format!("GPU: {e}")))?;
@@ -1982,11 +2044,11 @@ fn render_inner(
         .map_err(|e| Error::Render(format!("GPU readback: {e}")))?;
 
     {
-        let data = targets
-            .readback
+        let data = rb
+            .buffer
             .get_mapped_range(..)
             .map_err(|e| Error::Render(format!("GPU readback: {e}")))?;
-        let (stride, wu, hu) = (targets.row as usize, w as usize, h as usize);
+        let (stride, wu, hu) = (rb.row as usize, w as usize, h as usize);
         // A plain copy: two threads for large images already hide most of
         // the memory latency; more would mostly burn CPU time.
         let threads = if (w as u64 * h as u64) >= 1_000_000 {
@@ -2013,6 +2075,7 @@ fn render_inner(
                     dst.copy_from_slice(&src[..wu * 4]);
                 }
             }
+            Sink::Texture(_) => unreachable!("returned above"),
             Sink::Out(Out::Orgb(o)) => raster::copy_rows_u32(&data, stride, wu, hu, o, threads),
             Sink::Out(Out::Pixels(p)) => {
                 p.width = w;
@@ -2021,8 +2084,149 @@ fn render_inner(
             }
         }
     }
-    targets.readback.unmap();
+    rb.buffer.unmap();
     Ok(())
+}
+
+/// Checks that `t` can be the output of a `w × h` render: wgpu would report
+/// a mismatch as a validation error, which panics unless a scope catches it.
+fn check_output(t: &wgpu::Texture, w: u32, h: u32) -> Result<(), Error> {
+    let bad = |what: String| Err(Error::Render(format!("GPU: output texture {what}")));
+    if (t.width(), t.height()) != (w, h) {
+        return bad(format!(
+            "is {}×{}, the figure needs {w}×{h} (see `Figure::pixel_size`)",
+            t.width(),
+            t.height()
+        ));
+    }
+    if t.format() != GpuRenderer::OUTPUT_FORMAT {
+        return bad(format!(
+            "has format {:?}, not {:?}",
+            t.format(),
+            GpuRenderer::OUTPUT_FORMAT
+        ));
+    }
+    if !t.usage().contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
+        return bad("needs RENDER_ATTACHMENT usage".into());
+    }
+    if t.dimension() != wgpu::TextureDimension::D2
+        || t.depth_or_array_layers() != 1
+        || t.mip_level_count() != 1
+        || t.sample_count() != 1
+    {
+        return bad("must be a single-sample 2D texture with one layer and one mip level".into());
+    }
+    Ok(())
+}
+
+/// Whether 4× MSAA works for the targets on `device` (the adapter, which
+/// `Gpu::new` asks, is not known for a device handed in by a GUI).
+fn probe_samples(device: &wgpu::Device) -> u32 {
+    let ok = |format| {
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let _ = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 4,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        block_on(scope.pop()).is_none()
+    };
+    if ok(COLOR) && ok(DEPTH) {
+        4
+    } else {
+        1
+    }
+}
+
+/// A GPU renderer on a wgpu device that the caller owns, for GUIs that show
+/// the chart as a texture: no read-back to the CPU and no second device.
+///
+/// The caller also owns the output texture, so it decides how many there
+/// are and when they are reused:
+///
+/// ```ignore
+/// let renderer = GpuRenderer::new(device.clone(), queue.clone())?;
+/// let desc = GpuRenderer::texture_descriptor(fig.pixel_size());
+/// let texture = device.create_texture(&desc);
+/// fig.render_into_texture(&renderer, &texture)?; // then sample it in the GUI
+/// ```
+///
+/// Pass the *same* device and queue that the GUI renders with (a texture of
+/// another device cannot be used). The device needs no special features and
+/// at least the `downlevel_defaults` limits (2048 px textures, which also
+/// bound the figure size: larger figures fail with [`Error::Render`]).
+pub struct GpuRenderer {
+    gpu: Gpu,
+}
+
+impl GpuRenderer {
+    /// The format of the output textures.
+    pub const OUTPUT_FORMAT: wgpu::TextureFormat = COLOR;
+
+    /// Builds the pipelines on `device`. Unlike the `Backend::Gpu` device,
+    /// this one is not opened by dataviz: its error handler is left alone.
+    pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Result<Self, Error> {
+        // Backend shader compilation failures (e.g. on OpenGL) are `Internal`
+        // errors: without a scope they reach the uncaptured-error handler,
+        // which panics by default.
+        let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let samples = probe_samples(&device);
+        let gpu = Gpu::from_parts(device, queue, samples);
+        let errors = (
+            block_on(validation.pop()),
+            block_on(internal.pop()),
+            block_on(memory.pop()),
+        );
+        match errors {
+            (Some(e), _, _) | (None, Some(e), _) | (None, None, Some(e)) => {
+                Err(Error::Render(format!("GPU: {e}")))
+            }
+            _ => Ok(Self { gpu }),
+        }
+    }
+
+    /// A descriptor of an output texture of `size` pixels (usually
+    /// [`Figure::pixel_size`](super::Figure::pixel_size)): `OUTPUT_FORMAT`,
+    /// `RENDER_ATTACHMENT | TEXTURE_BINDING` usage. Add what else you need,
+    /// e.g. `desc.usage |= wgpu::TextureUsages::COPY_SRC`.
+    pub fn texture_descriptor((width, height): (u32, u32)) -> wgpu::TextureDescriptor<'static> {
+        wgpu::TextureDescriptor {
+            label: Some("dataviz output"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: Self::OUTPUT_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        }
+    }
+
+    /// Draws `scene` into `texture` (straight alpha, replacing its content).
+    pub(crate) fn render(
+        &self,
+        scene: &Scene,
+        fonts: &FontSet,
+        scale: f64,
+        texture: &wgpu::Texture,
+    ) -> Result<(), Error> {
+        render_sink(&self.gpu, scene, fonts, scale, Sink::Texture(texture))
+    }
 }
 
 #[cfg(test)]
@@ -2229,5 +2433,196 @@ END
             .surface_fn(|x, y| x + y, (-2.0, 2.0), (-2.0, 2.0), 10);
         fig.to_pixels().unwrap();
         assert_ne!(id(&mut fig), first, "new data must replace the mesh");
+    }
+
+    fn any_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        let instance = wgpu::Instance::new(desc.with_env());
+        let adapter = super::block_on(instance.request_adapter(&Default::default())).ok()?;
+        eprintln!("test adapter: {:?}", adapter.get_info());
+        super::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            ..Default::default()
+        }))
+        .ok()
+    }
+
+    /// Reads a `Rgba8Unorm` texture back to tightly packed bytes.
+    fn read_texture(device: &wgpu::Device, queue: &wgpu::Queue, t: &wgpu::Texture) -> Vec<u8> {
+        let (w, h) = (t.width(), t.height());
+        let row = (w * 4).div_ceil(256) * 256;
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: row as u64 * h as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            t.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([enc.finish()]);
+        buf.map_async(wgpu::MapMode::Read, .., |r| r.unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let data = buf.get_mapped_range(..).unwrap();
+        data.chunks(row as usize)
+            .flat_map(|r| r[..w as usize * 4].iter().copied())
+            .collect()
+    }
+
+    /// A texture a caller would make: the renderer's descriptor plus `COPY_SRC`
+    /// so the test can read it back.
+    fn out_texture(device: &wgpu::Device, size: (u32, u32)) -> wgpu::Texture {
+        let mut d = super::GpuRenderer::texture_descriptor(size);
+        d.usage |= wgpu::TextureUsages::COPY_SRC;
+        device.create_texture(&d)
+    }
+
+    /// A renderer on any device, or `None` (skip) when this machine has none
+    /// that can run it, e.g. the 3D shaders do not compile on wgpu's GL backend.
+    fn any_renderer() -> Option<(wgpu::Device, wgpu::Queue, super::GpuRenderer)> {
+        let Some((device, queue)) = any_device() else {
+            eprintln!("no wgpu adapter: skipped");
+            return None;
+        };
+        match super::GpuRenderer::new(device.clone(), queue.clone()) {
+            Ok(r) => Some((device, queue, r)),
+            Err(e) => {
+                eprintln!("device cannot run the renderer: skipped ({e})");
+                None
+            }
+        }
+    }
+
+    /// `render_into_texture` draws the same picture as the CPU, reuses one
+    /// texture across figures, follows resizes and keeps straight alpha.
+    #[test]
+    fn texture_matches_cpu() {
+        let Some((device, queue, renderer)) = any_renderer() else {
+            return;
+        };
+        let mut fig = figure();
+        let cpu = fig
+            .backend(Backend::Cpu { threads: 1 })
+            .to_pixels()
+            .unwrap();
+
+        let size = fig.pixel_size();
+        assert_eq!(size, (cpu.width, cpu.height));
+        let tex = out_texture(&device, size);
+        for u in [
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
+            wgpu::TextureUsages::TEXTURE_BINDING,
+        ] {
+            assert!(tex.usage().contains(u), "{u:?} is needed by Slint");
+        }
+        assert_eq!(tex.format(), super::GpuRenderer::OUTPUT_FORMAT);
+        fig.render_into_texture(&renderer, &tex).unwrap();
+        let px = read_texture(&device, &queue, &tex);
+        let (mean, big) = compare(&cpu.rgba, &px);
+        assert!(
+            mean < 1.5 && big < 0.005,
+            "mean {mean}, very different {big}"
+        );
+
+        // Reusing the texture for a different figure replaces every pixel.
+        let mut other = Figure::new(640, 420);
+        other.axes().line([0.0, 1.0], [1.0, 0.0]).width(5.0);
+        other.render_into_texture(&renderer, &tex).unwrap();
+        let px2 = read_texture(&device, &queue, &tex);
+        let cpu2 = other
+            .backend(Backend::Cpu { threads: 1 })
+            .to_pixels()
+            .unwrap();
+        let (mean, big) = compare(&cpu2.rgba, &px2);
+        assert!(
+            mean < 1.5 && big < 0.005,
+            "second figure: mean {mean}, very different {big}"
+        );
+        assert_ne!(px, px2);
+
+        // A new size needs a new texture, and `pixel_size` says which.
+        fig.scale(2.0);
+        let size = fig.pixel_size();
+        assert_eq!(size, (1280, 840));
+        let big_tex = out_texture(&device, size);
+        fig.render_into_texture(&renderer, &big_tex).unwrap();
+        // ...and the small figure still renders afterwards.
+        other.render_into_texture(&renderer, &tex).unwrap();
+        assert_eq!(read_texture(&device, &queue, &tex), px2);
+
+        // Straight alpha with a transparent background: no darkened edges.
+        let mut fig = Figure::new(200, 120);
+        fig.theme(Theme {
+            background: Color::rgba(255, 255, 255, 0.0),
+            plot_background: Color::rgba(255, 255, 255, 0.0),
+            ..Theme::default()
+        });
+        fig.axes().line([0.0, 1.0], [0.0, 1.0]).width(6.0);
+        let t = out_texture(&device, fig.pixel_size());
+        fig.render_into_texture(&renderer, &t).unwrap();
+        let px = read_texture(&device, &queue, &t);
+        let cpu = fig
+            .backend(Backend::Cpu { threads: 1 })
+            .to_pixels()
+            .unwrap();
+        assert!(px.chunks(4).any(|p| p[3] > 0 && p[3] < 255), "AA edges");
+        let (mean, _) = compare(&cpu.rgba, &px);
+        assert!(mean < 2.5, "straight alpha differs from the CPU: {mean}");
+    }
+
+    /// Unsuitable textures are an `Err`, never a panic, and leave the renderer
+    /// usable.
+    #[test]
+    fn texture_rejects_bad_targets() {
+        let Some((device, queue, renderer)) = any_renderer() else {
+            return;
+        };
+        let mut fig = figure();
+        let (w, h) = fig.pixel_size();
+        let good = super::GpuRenderer::texture_descriptor((w, h));
+        let make = |f: &dyn Fn(&mut wgpu::TextureDescriptor<'static>)| {
+            let mut d = good.clone();
+            f(&mut d);
+            device.create_texture(&d)
+        };
+        let bad = [
+            ("wrong size", make(&|d| d.size.width = w - 1)),
+            (
+                "wrong format",
+                make(&|d| d.format = wgpu::TextureFormat::Rgba8UnormSrgb),
+            ),
+            (
+                "no RENDER_ATTACHMENT",
+                make(&|d| d.usage = wgpu::TextureUsages::TEXTURE_BINDING),
+            ),
+            ("mip levels", make(&|d| d.mip_level_count = 2)),
+        ];
+        for (what, t) in &bad {
+            let e = fig.render_into_texture(&renderer, t);
+            assert!(e.is_err(), "{what} must be rejected");
+        }
+        // Still works afterwards.
+        let t = out_texture(&device, (w, h));
+        fig.render_into_texture(&renderer, &t).unwrap();
+        let cpu = fig
+            .backend(Backend::Cpu { threads: 1 })
+            .to_pixels()
+            .unwrap();
+        let (mean, _) = compare(&cpu.rgba, &read_texture(&device, &queue, &t));
+        assert!(mean < 1.5, "mean {mean}");
     }
 }

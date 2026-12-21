@@ -261,6 +261,17 @@ impl Figure {
         (self.width, self.height)
     }
 
+    /// Width and height of the raster output in device pixels: [`size`]
+    /// times the [`scale`], rounded. This is the size of [`Pixels`], and of
+    /// the texture that [`Figure::render_into_texture`] needs.
+    ///
+    /// [`size`]: Figure::size
+    /// [`scale`]: Figure::scale
+    pub fn pixel_size(&self) -> (u32, u32) {
+        let px = |v: f64| (v * self.scale).round().max(1.0) as u32;
+        (px(self.width), px(self.height))
+    }
+
     /// Changes the size in pixels (e.g. when the panel showing the figure
     /// is resized).
     pub fn resize(&mut self, width: u32, height: u32) -> &mut Self {
@@ -464,11 +475,44 @@ impl Figure {
         self.render_out(super::render::Out::Orgb(out))
     }
 
+    /// Draws the figure on the GPU of `renderer` into `texture`, replacing
+    /// its content, without reading the pixels back (`gpu` feature). The
+    /// figure's [backend](Figure::backend) is ignored.
+    ///
+    /// The texture must belong to the renderer's device and match
+    /// [`GpuRenderer::OUTPUT_FORMAT`] and [`Figure::pixel_size`], with
+    /// `RENDER_ATTACHMENT` usage; [`GpuRenderer::texture_descriptor`] makes
+    /// a suitable one. Anything else is an [`Error`] and draws nothing. The
+    /// result is straight alpha.
+    ///
+    /// The commands go to the renderer's queue: whatever is submitted to it
+    /// afterwards (the GUI sampling the texture) sees the finished image.
+    /// Reusing the texture for the next frame is correct on that queue; how
+    /// many textures to cycle through is up to the caller.
+    ///
+    /// [`GpuRenderer::OUTPUT_FORMAT`]: super::GpuRenderer::OUTPUT_FORMAT
+    /// [`GpuRenderer::texture_descriptor`]: super::GpuRenderer::texture_descriptor
+    #[cfg(feature = "gpu")]
+    pub fn render_into_texture(
+        &mut self,
+        renderer: &super::gpu::GpuRenderer,
+        texture: &wgpu::Texture,
+    ) -> Result<(), Error> {
+        let scene = self.raster_scene_for(true).0;
+        let fonts = self.fonts();
+        renderer.render(&scene, &fonts, self.scale, texture)
+    }
+
     /// The scene for raster output with the figure's back end: on the GPU,
     /// 3D plots of opaque faces stay on the GPU between frames (only the
     /// camera is sent when the view turns).
     pub(crate) fn raster_scene(&mut self) -> (Scene, Vec<Layout>) {
         let gpu = cfg!(feature = "gpu") && matches!(self.backend, Backend::Gpu);
+        self.raster_scene_for(gpu)
+    }
+
+    /// [`Figure::raster_scene`] with the GPU's retained meshes on or off.
+    fn raster_scene_for(&mut self, gpu: bool) -> (Scene, Vec<Layout>) {
         for c in &mut self.cells {
             c.axes.gpu_mesh = gpu;
         }

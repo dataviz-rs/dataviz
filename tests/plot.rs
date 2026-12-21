@@ -604,3 +604,21 @@ fn output_is_deterministic() {
         assert_eq!(render(), render(), "{name}");
     }
 }
+
+/// `Figure::pixel_size` is exactly the size of the rendered raster.
+#[test]
+fn pixel_size_matches_raster() {
+    for (w, h) in [(640, 420), (333, 217)] {
+        for scale in [1.0, 1.25, 1.5, 2.0, 0.5, 2.7] {
+            let mut fig = Figure::new(w, h);
+            fig.axes().line([0.0, 1.0], [0.0, 1.0]);
+            fig.scale(scale);
+            let px = fig.to_pixels().unwrap();
+            assert_eq!(
+                fig.pixel_size(),
+                (px.width, px.height),
+                "{w}x{h} at scale {scale}"
+            );
+        }
+    }
+}
