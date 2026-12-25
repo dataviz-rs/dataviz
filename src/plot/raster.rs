@@ -1099,7 +1099,7 @@ pub(crate) fn layout_text(
             }
         } else {
             let gt = ts.pre_concat(Transform::from_row(k, 0.0, 0.0, k, pen, y));
-            let bold = t.bold.then(|| (t.size as f32 * 0.07) / k);
+            let bold = t.bold.then_some((t.size as f32 * 0.07) / k);
             draw(GlyphDraw::Outline { path, ts: gt, bold });
         }
     });
