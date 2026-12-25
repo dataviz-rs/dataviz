@@ -11,6 +11,10 @@
   described, and the tools carry MCP annotations (read-only, network).
   A Dockerfile and `glama.json` for the Glama listing.
 
+- `Figure::render_into_texture` allows rendering a figure directly into a
+  `wgpu::Texture` owned by the GUI without CPU readback. Exposed dataviz's
+  `wgpu` in the API along with new `GpuRenderer` backend and helper methods.
+
 ### Fixed
 - Python: calling `bar` or `barh` again with the same categories draws
   grouped bars, as documented, instead of drawing them on top of each

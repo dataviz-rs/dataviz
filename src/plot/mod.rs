@@ -59,6 +59,8 @@ pub use axes::{Axes, AxesKind};
 pub use axis::{Axis, TickSpec};
 pub use color::{Color, Colormap, Palette};
 pub use figure::Figure;
+#[cfg(feature = "gpu")]
+pub use gpu::GpuRenderer;
 pub use legend::LegendPosition;
 pub use output::{Backend, Error, Format, Pixels};
 pub use scale::Scale;

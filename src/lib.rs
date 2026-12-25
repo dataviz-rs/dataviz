@@ -26,6 +26,10 @@
 //! [`plot::series`]). `use dataviz::prelude::*;` imports the common types.
 
 pub mod plot;
+/// The wgpu version that [`plot::GpuRenderer`] and
+/// [`Figure::render_into_texture`](plot::Figure::render_into_texture) use.
+#[cfg(feature = "gpu")]
+pub use wgpu;
 
 /// Everything needed for the [`plot`] API: `use dataviz::prelude::*;`
 pub mod prelude {
