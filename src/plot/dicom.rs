@@ -4,8 +4,9 @@
 //! Hounsfield units) applied.
 //!
 //! Uncompressed transfer syntaxes are read (implicit and explicit VR,
-//! little and big endian: what scanners and PACS exports mostly use);
-//! compressed pixel data (JPEG, JPEG 2000, RLE) is reported as an error.
+//! little and big endian: what scanners and PACS exports mostly use), and
+//! RLE Lossless; other compressed pixel data (JPEG, JPEG 2000) is reported
+//! as an error.
 
 use super::volume_file::VolumeData;
 use std::path::Path;
@@ -33,6 +34,7 @@ const EXPLICIT_LE: &str = "1.2.840.10008.1.2.1";
 const IMPLICIT_LE: &str = "1.2.840.10008.1.2";
 const EXPLICIT_BE: &str = "1.2.840.10008.1.2.2";
 const DEFLATED: &str = "1.2.840.10008.1.2.1.99";
+const RLE: &str = "1.2.840.10008.1.2.5";
 
 /// VRs with a 2-byte reserved field and a 4-byte length in explicit VR.
 fn long_vr(vr: &[u8]) -> bool {
@@ -133,6 +135,66 @@ impl<'a> Parser<'a> {
         }
         Some(())
     }
+
+    /// The fragments of encapsulated pixel data, without the basic offset
+    /// table (the first item).
+    fn fragments(&mut self) -> Option<Vec<&'a [u8]>> {
+        let mut items = Vec::new();
+        loop {
+            let e = self.next()?;
+            match e.tag {
+                (0xFFFE, 0xE000) => items.push(e.value?),
+                (0xFFFE, 0xE0DD) => break,
+                _ => return None,
+            }
+        }
+        Some(items.split_first()?.1.to_vec())
+    }
+}
+
+/// Expands the PackBits-style runs of one RLE segment to `len` bytes.
+fn unpack_segment(b: &[u8], len: usize) -> Option<Vec<u8>> {
+    let (mut out, mut i) = (Vec::new(), 0);
+    while out.len() < len {
+        let n = *b.get(i)? as usize;
+        i += 1;
+        match n {
+            0..=127 => {
+                out.extend_from_slice(b.get(i..i + n + 1)?);
+                i += n + 1;
+            }
+            128 => {}
+            _ => {
+                out.resize(out.len() + 257 - n, *b.get(i)?);
+                i += 1;
+            }
+        }
+    }
+    out.truncate(len);
+    Some(out)
+}
+
+/// Appends one RLE Lossless frame (PS3.5, annex G) of `n` pixels to `out`,
+/// as little-endian values of `size` bytes.
+fn unpack_frame(frame: &[u8], n: usize, size: usize, out: &mut Vec<u8>) -> Option<()> {
+    // Header: the number of segments, then their offsets.
+    let word = |i: usize| -> Option<usize> {
+        let a: [u8; 4] = frame.get(i * 4..i * 4 + 4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(a) as usize)
+    };
+    if word(0)? != size {
+        return None;
+    }
+    // One segment per byte of the pixels, the most significant first.
+    let mut planes = Vec::with_capacity(size);
+    for i in (1..=size).rev() {
+        let end = if i < size { word(i + 1)? } else { frame.len() };
+        planes.push(unpack_segment(frame.get(word(i)?..end)?, n)?);
+    }
+    for k in 0..n {
+        out.extend(planes.iter().map(|p| p[k]));
+    }
+    Some(())
 }
 
 fn text(v: &[u8]) -> String {
@@ -177,7 +239,7 @@ impl Slice {
             pos = meta.pos;
         }
         let (explicit, big) = match syntax.as_str() {
-            EXPLICIT_LE => (true, false),
+            EXPLICIT_LE | RLE => (true, false),
             IMPLICIT_LE => (false, false),
             EXPLICIT_BE => (true, true),
             DEFLATED => return Err("DICOM: deflated datasets are not supported".into()),
@@ -202,10 +264,15 @@ impl Slice {
         let (mut slope, mut inter) = (1.0f64, 0.0f64);
         let mut samples = 1u16;
         let mut pixels: Option<&[u8]> = None;
+        let mut fragments = None;
         while p.pos < bytes.len() {
             let Some(e) = p.next() else { break };
             let Some(v) = e.value else {
                 if e.tag == (0x7FE0, 0x0010) {
+                    if syntax == RLE {
+                        fragments = Some(p.fragments().ok_or("DICOM: bad RLE pixel data")?);
+                        break;
+                    }
                     return Err(
                         "DICOM: encapsulated (compressed) pixel data is not supported".into(),
                     );
@@ -256,7 +323,9 @@ impl Slice {
         if samples != 1 {
             return Err("DICOM: color images are not volumes".into());
         }
-        let px = pixels.ok_or("DICOM: no pixel data")?;
+        if pixels.is_none() && fragments.is_none() {
+            return Err("DICOM: no pixel data".into());
+        }
         let n = rows
             .checked_mul(cols)
             .and_then(|n| n.checked_mul(s.frames))
@@ -268,7 +337,20 @@ impl Slice {
             32 => 4,
             b => return Err(format!("DICOM: {b} bits per pixel is not supported")),
         };
-        let raw = px
+        let mut unpacked = Vec::new();
+        if syntax == RLE {
+            // Every frame is exactly one fragment.
+            let frames = fragments
+                .filter(|f| f.len() == s.frames)
+                .ok_or("DICOM: RLE pixel data does not have one fragment per frame")?;
+            for f in frames {
+                unpack_frame(f, rows * cols, size, &mut unpacked)
+                    .ok_or("DICOM: bad RLE pixel data")?;
+            }
+            pixels = Some(&unpacked);
+        }
+        let raw = pixels
+            .unwrap_or_default()
             .get(..n * size)
             .ok_or("DICOM: pixel data shorter than the image")?;
         let (sl, it) = (slope as f32, inter as f32);

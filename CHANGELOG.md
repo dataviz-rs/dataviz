@@ -15,6 +15,8 @@
   `wgpu::Texture` owned by the GUI without CPU readback. Exposed dataviz's
   `wgpu` in the API along with new `GpuRenderer` backend and helper methods.
 
+- DICOM (`plot::dicom`): RLE Lossless compressed images are read.
+
 ### Fixed
 - Python: calling `bar` or `barh` again with the same categories draws
   grouped bars, as documented, instead of drawing them on top of each
