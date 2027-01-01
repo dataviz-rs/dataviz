@@ -30,8 +30,8 @@ Stability section of the README): new features in 1.x minor versions.
 - [x] Network: hierarchical edge bundling, arc diagrams
 - [x] Grammar of graphics (data + mark + encodings, facets) in Rust, JSON, Python
 - [x] Volume files: NIfTI, VTK structured points, MetaImage
-- [x] DICOM series (a directory of slices) as volumes (uncompressed)
-- [ ] Compressed DICOM (JPEG lossless, JPEG 2000, RLE)
+- [x] DICOM series (a directory of slices) as volumes (uncompressed, RLE)
+- [ ] Compressed DICOM (JPEG lossless, JPEG 2000)
 - [x] Shaded (gradient-lit) volume rendering on the CPU
 - [ ] Volume rendering on the GPU
 
